@@ -1,0 +1,133 @@
+from flask import Flask, request
+from twilio.twiml.messaging_response import MessagingResponse
+from twilio.rest import Client
+from datetime import datetime
+import re
+import time
+from threading import Thread
+
+app = Flask(__name__)
+
+# ---------------- TWILIO ----------------
+ACCOUNT_SID = "YOUR_TWILIO_SID"
+AUTH_TOKEN = "YOUR_TWILIO_AUTH_TOKEN"
+TWILIO_NUMBER = "+1234567890"
+YOUR_PHONE = "+15413937873"  # 541-393-7873
+
+client = Client(ACCOUNT_SID, AUTH_TOKEN)
+
+# ---------------- LOGIC ----------------
+TRIGGER_KEYWORDS = [
+    "estimate", "quote", "price", "haul", "hauling",
+    "junk removal", "pickup", "job"
+]
+
+ADDRESS_REGEX = r"\d{1,6}\s[\w\s]+(?:street|st|road|rd|avenue|ave|lane|ln|drive|dr|blvd|court|ct)\b"
+
+FOLLOW_UP_DELAY = 1800  # 30 minutes
+pending_followups = {}
+
+# ---------------- FOLLOW-UP THREAD ----------------
+def follow_up_checker():
+    while True:
+        now = time.time()
+        for number in list(pending_followups.keys()):
+            data = pending_followups[number]
+            if now - data["timestamp"] >= FOLLOW_UP_DELAY:
+                client.messages.create(
+                    body=(
+                        "Just checking back in — could you please send the pickup address "
+                        "and photos so we can give you an accurate estimate?"
+                    ),
+                    from_=TWILIO_NUMBER,
+                    to=number
+                )
+                del pending_followups[number]
+        time.sleep(60)
+
+Thread(target=follow_up_checker, daemon=True).start()
+
+# ---------------- QUOTE CALC ----------------
+def calculate_quote(num_images):
+    base = 100
+    per_image = 250
+    quote = base + (num_images - 1) * per_image
+    return min(max(quote, 100), 2000)
+
+# ---------------- SMS HANDLER ----------------
+@app.route("/sms", methods=["POST"])
+def sms_reply():
+    body = request.form.get("Body", "").lower()
+    customer_number = request.form.get("From", "Unknown")
+    now_str = datetime.now().strftime("%Y-%m-%d %I:%M %p")
+    num_images = int(request.form.get("NumMedia", 0))
+
+    resp = MessagingResponse()
+
+    # Detect address
+    address_match = re.search(ADDRESS_REGEX, body, re.IGNORECASE)
+    address = address_match.group(0) if address_match else ""
+
+    # If customer sends pictures → send quote
+    if num_images > 0:
+        quote = calculate_quote(num_images)
+
+        resp.message(
+            f"Based on the photos you sent, your estimated hauling cost is around "
+            f"${quote}. Final price may change slightly after on-site confirmation."
+        )
+
+        pending_followups.pop(customer_number, None)
+
+        # Notify YOU
+        client.messages.create(
+            body=(
+                "📸 Photo Quote Sent\n"
+                f"Time: {now_str}\n"
+                f"Customer: {customer_number}\n"
+                f"Photos: {num_images}\n"
+                f"Estimated Quote: ${quote}\n"
+                f"Address: {address if address else 'Not provided'}"
+            ),
+            from_=TWILIO_NUMBER,
+            to=YOUR_PHONE
+        )
+
+        return str(resp)
+
+    # Trigger on estimate / hauling text
+    if any(word in body for word in TRIGGER_KEYWORDS):
+        client.messages.create(
+            body=(
+                "🚛 New Estimate Lead\n"
+                f"Time: {now_str}\n"
+                f"Customer Phone: {customer_number}\n"
+                f"Address: {address if address else 'Missing'}\n"
+                f"Message: {body}"
+            ),
+            from_=TWILIO_NUMBER,
+            to=YOUR_PHONE
+        )
+
+        if not address:
+            pending_followups[customer_number] = {
+                "timestamp": time.time()
+            }
+            resp.message(
+                "Thanks for reaching out! Please send the pickup address and photos "
+                "of the items so we can give you an estimate."
+            )
+        else:
+            resp.message(
+                "Thanks! Please send photos of the items so we can provide a quote."
+            )
+    else:
+        resp.message(
+            "Thanks for contacting us! Let us know if you need a hauling estimate."
+        )
+
+    return str(resp)
+
+# ---------------- RUN SERVER ----------------
+if __name__ == "__main__":
+    app.run(debug=True)
